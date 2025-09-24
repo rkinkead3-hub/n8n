@@ -279,5 +279,212 @@ describe('ExportService', () => {
 				'File in use',
 			);
 		});
+
+		it('should handle file splitting at 500 entities correctly', async () => {
+			const outputDir = '/test/output';
+			const largePage = Array.from({ length: 500 }, (_, i) => ({
+				id: i + 1,
+				email: `user${i + 1}@test.com`,
+			}));
+
+			// Mock file system operations
+			jest.mocked(readdir).mockResolvedValue([]);
+			jest.mocked(mkdir).mockResolvedValue(undefined);
+			jest.mocked(appendFile).mockResolvedValue(undefined);
+
+			// Mock database queries - return 3 pages of 500 entities each
+			jest
+				.mocked(mockDataSource.query)
+				.mockResolvedValueOnce(largePage) // First page of User entities
+				.mockResolvedValueOnce(largePage) // Second page of User entities
+				.mockResolvedValueOnce(largePage) // Third page of User entities
+				.mockResolvedValueOnce([]) // User empty (end of User data)
+				.mockResolvedValueOnce([]); // Workflow empty
+
+			await exportService.exportEntities(outputDir);
+
+			// Verify file splitting logic - should create 3 files for User entity
+			expect(appendFile).toHaveBeenCalledTimes(3);
+
+			// First call should go to user.jsonl (500 entities)
+			expect(appendFile).toHaveBeenNthCalledWith(
+				1,
+				'/test/output/user.jsonl',
+				expect.any(String),
+				'utf8',
+			);
+
+			// Second call should go to user.2.jsonl (500 entities)
+			expect(appendFile).toHaveBeenNthCalledWith(
+				2,
+				'/test/output/user.2.jsonl',
+				expect.any(String),
+				'utf8',
+			);
+
+			// Third call should go to user.3.jsonl (500 entities)
+			expect(appendFile).toHaveBeenNthCalledWith(
+				3,
+				'/test/output/user.3.jsonl',
+				expect.any(String),
+				'utf8',
+			);
+		});
+
+		it('should handle database errors gracefully', async () => {
+			const outputDir = '/test/output';
+
+			// Mock file system operations
+			(readdir as jest.Mock).mockResolvedValue([]);
+			(mkdir as jest.Mock).mockResolvedValue(undefined);
+
+			// Mock database query to throw an error
+			jest.mocked(mockDataSource.query).mockRejectedValue(new Error('Database connection failed'));
+
+			await expect(exportService.exportEntities(outputDir)).rejects.toThrow(
+				'Database connection failed',
+			);
+		});
+
+		it('should handle file system errors gracefully', async () => {
+			const outputDir = '/test/output';
+
+			// Mock file system operations to throw an error
+			(mkdir as jest.Mock).mockRejectedValue(new Error('Permission denied'));
+
+			await expect(exportService.exportEntities(outputDir)).rejects.toThrow('Permission denied');
+		});
+
+		it('should export migrations table when it has data', async () => {
+			const outputDir = '/test/output';
+			const mockMigrations = [
+				{ id: '001', name: 'InitialMigration', timestamp: '1000' },
+				{ id: '002', name: 'AddUsersTable', timestamp: '2000' },
+			];
+
+			// Mock file system operations
+			jest.mocked(readdir).mockResolvedValue([]);
+			jest.mocked(mkdir).mockResolvedValue(undefined);
+			jest.mocked(appendFile).mockResolvedValue(undefined);
+
+			// Mock database queries to return migrations data
+			jest.mocked(mockDataSource.query).mockImplementation(async (query: string) => {
+				if (query.includes('migrations') && query.includes('COUNT')) {
+					return [{ count: '2' }];
+				}
+				if (query.includes('migrations') && query.includes('SELECT *')) {
+					return mockMigrations;
+				}
+				// For regular entity queries, return empty array
+				return [];
+			});
+
+			// Test the exportMigrationsTable method directly since it's not called in exportEntities
+			// @ts-expect-error Accessing private method for testing
+			await exportService.exportMigrationsTable(outputDir);
+
+			// Verify migrations file was created
+			expect(appendFile).toHaveBeenCalledWith(
+				'/test/output/migrations.jsonl',
+				JSON.stringify(mockMigrations[0]) + '\n' + JSON.stringify(mockMigrations[1]) + '\n',
+				'utf8',
+			);
+
+			// Verify logging
+			expect(mockLogger.info).toHaveBeenCalledWith(
+				'   ✅ Completed export for migrations: 2 entities in 1 file',
+			);
+		});
+	});
+
+	describe('clearExistingEntityFiles', () => {
+		it('should clear existing entity files successfully', async () => {
+			const outputDir = '/test/output';
+			const entityName = 'user';
+			const existingFiles = [
+				'user.jsonl',
+				'user.1.jsonl',
+				'user.2.jsonl',
+				'other.txt',
+				'workflow.jsonl',
+			];
+
+			// Mock file system operations
+			(readdir as jest.Mock).mockResolvedValue(existingFiles);
+			(rm as jest.Mock).mockResolvedValue(undefined);
+
+			// Access private method for testing
+			// @ts-expect-error Accessing private method for testing
+			await exportService.clearExistingEntityFiles(outputDir, entityName);
+
+			// Verify only entity files are deleted
+			expect(rm).toHaveBeenCalledWith('/test/output/user.jsonl');
+			expect(rm).toHaveBeenCalledWith('/test/output/user.1.jsonl');
+			expect(rm).toHaveBeenCalledWith('/test/output/user.2.jsonl');
+			expect(rm).not.toHaveBeenCalledWith('/test/output/other.txt');
+			expect(rm).not.toHaveBeenCalledWith('/test/output/workflow.jsonl');
+
+			// Verify logging
+			expect(mockLogger.info).toHaveBeenCalledWith(
+				'   🗑️  Found 3 existing file(s) for user, deleting...',
+			);
+			expect(mockLogger.info).toHaveBeenCalledWith('      Deleted: user.jsonl');
+			expect(mockLogger.info).toHaveBeenCalledWith('      Deleted: user.1.jsonl');
+			expect(mockLogger.info).toHaveBeenCalledWith('      Deleted: user.2.jsonl');
+		});
+
+		it('should handle no existing files gracefully', async () => {
+			const outputDir = '/test/output';
+			const entityName = 'user';
+			const existingFiles = ['other.txt', 'workflow.jsonl'];
+
+			// Mock file system operations
+			(readdir as jest.Mock).mockResolvedValue(existingFiles);
+
+			// Access private method for testing
+			// @ts-expect-error Accessing private method for testing
+			await exportService.clearExistingEntityFiles(outputDir, entityName);
+
+			// Verify no files are deleted
+			expect(rm).not.toHaveBeenCalled();
+
+			// Verify no logging for deletion
+			expect(mockLogger.info).not.toHaveBeenCalledWith(expect.stringContaining('Found'));
+		});
+
+		it('should handle empty directory gracefully', async () => {
+			const outputDir = '/test/output';
+			const entityName = 'user';
+			const existingFiles: string[] = [];
+
+			// Mock file system operations
+			(readdir as jest.Mock).mockResolvedValue(existingFiles);
+
+			// Access private method for testing
+			// @ts-expect-error Accessing private method for testing
+			await exportService.clearExistingEntityFiles(outputDir, entityName);
+
+			// Verify no files are deleted
+			expect(rm).not.toHaveBeenCalled();
+
+			// Verify no logging for deletion
+			expect(mockLogger.info).not.toHaveBeenCalledWith(expect.stringContaining('Found'));
+		});
+
+		it('should handle file deletion errors gracefully', async () => {
+			const outputDir = '/test/output';
+			const entityName = 'user';
+			const existingFiles = ['user.jsonl', 'user.1.jsonl'];
+
+			// Mock file system operations
+			(readdir as jest.Mock).mockResolvedValue(existingFiles);
+			(rm as jest.Mock).mockRejectedValue(new Error('File in use'));
+
+			// Access private method for testing
+			// @ts-expect-error Accessing private method for testing
+			await expect(exportService.clearExistingEntityFiles(outputDir, entityName)).rejects.toThrow(
+				'File in use',
+			);
+		});
 	});
 });
