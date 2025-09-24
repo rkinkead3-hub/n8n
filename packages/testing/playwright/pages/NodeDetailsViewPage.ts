@@ -872,6 +872,26 @@ export class NodeDetailsViewPage extends BasePage {
 		return this.getResourceLocator(paramName).getByTestId('rlc-mode-selector');
 	}
 
+	getResourceLocatorSearch(paramName: string) {
+		return this.getResourceLocator(paramName).getByTestId('rlc-search');
+	}
+
+	getParameterInputIssues() {
+		return this.page.getByTestId('parameter-issues');
+	}
+
+	getResourceLocatorItems() {
+		return this.page.getByTestId('rlc-item');
+	}
+
+	getAddResourceItem() {
+		return this.page.getByTestId('rlc-item-add-resource');
+	}
+
+	getExpressionModeToggle(index: number = 1) {
+		return this.page.getByTestId('radio-button-expression').nth(index);
+	}
+
 	getResourceLocatorModeSelectorInput(paramName: string) {
 		return this.getResourceLocatorModeSelector(paramName).locator('input');
 	}
