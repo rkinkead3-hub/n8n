@@ -1,3 +1,4 @@
+import { AUTH_COOKIE_NAME, RESPONSE_ERROR_MESSAGES } from '@/constants';
 import { Logger } from '@n8n/backend-common';
 import { GlobalConfig } from '@n8n/config';
 import { Time } from '@n8n/constants';
@@ -8,9 +9,9 @@ import { createHash } from 'crypto';
 import type { NextFunction, Response } from 'express';
 import { JsonWebTokenError, TokenExpiredError } from 'jsonwebtoken';
 import type { StringValue as TimeUnitValue } from 'ms';
+import { ErrorReporter } from 'n8n-core';
 
 import config from '@/config';
-import { AUTH_COOKIE_NAME, RESPONSE_ERROR_MESSAGES } from '@/constants';
 import { AuthError } from '@/errors/response-errors/auth.error';
 import { ForbiddenError } from '@/errors/response-errors/forbidden.error';
 import { License } from '@/license';
@@ -52,6 +53,7 @@ export class AuthService {
 		private readonly userRepository: UserRepository,
 		private readonly invalidAuthTokenRepository: InvalidAuthTokenRepository,
 		private readonly mfaService: MfaService,
+		private readonly errorReporter: ErrorReporter,
 	) {
 		const restEndpoint = globalConfig.endpoints.rest;
 		this.skipBrowserIdCheckEndpoints = [
@@ -72,8 +74,14 @@ export class AuthService {
 		];
 	}
 
-	createAuthMiddleware(allowSkipMFA: boolean) {
+	createAuthMiddleware(allowSkipMFA: boolean, apiKeyAuth: boolean = false) {
 		return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+			// If route requests API key authentication, we need to check it first and skip the rest of the auth checks
+			if (apiKeyAuth) {
+				await this.checkAPIKey(req, res, next);
+				return;
+			}
+
 			const token = req.cookies[AUTH_COOKIE_NAME];
 			if (token) {
 				try {
@@ -110,6 +118,66 @@ export class AuthService {
 			if (req.user) next();
 			else res.status(401).json({ status: 'error', message: 'Unauthorized' });
 		};
+	}
+
+	extractAPIKeyFromHeader(headerValue: string) {
+		if (!headerValue.startsWith('Bearer')) {
+			throw new AuthError('Invalid authorization header format');
+		}
+		const apiKeyMatch = headerValue.match(/^Bearer\s+(.+)$/i);
+		if (apiKeyMatch) {
+			return apiKeyMatch[1];
+		}
+		throw new AuthError('Invalid authorization header format');
+	}
+
+	async checkAPIKey(req: AuthenticatedRequest, response: Response, next: NextFunction) {
+		const headerValue = req.headers['authorization'];
+		if (!headerValue || typeof headerValue !== 'string') {
+			response.status(401).json({ status: 'error', message: 'API key is required' });
+			return;
+		}
+		try {
+			const apiKey = this.extractAPIKeyFromHeader(headerValue);
+
+			const keyOwner = await this.userRepository.findByAPIKey(apiKey);
+
+			if (!keyOwner) {
+				response.status(401).json({ status: 'error', message: 'Invalid API key' });
+				return;
+			}
+
+			if (keyOwner.disabled) {
+				response.status(403).json({ status: 'error', message: 'User is disabled' });
+				return;
+			}
+			req.user = keyOwner;
+
+			// If API key looks like a JWT, verify it to ensure it's not expired
+			// Legacy API keys (e.g. starting with "n8n_api_") are not JWTs and skip verification
+			const decoded = this.jwtService.decode(apiKey);
+			if (decoded) {
+				try {
+					this.jwtService.verify(apiKey);
+				} catch (e) {
+					if (e instanceof TokenExpiredError || e instanceof JsonWebTokenError) {
+						response.status(401).json({ status: 'error', message: 'Invalid API key' });
+						return;
+					}
+					this.errorReporter.error(e);
+					throw e;
+				}
+			}
+
+			next();
+		} catch (error) {
+			this.errorReporter.error(error);
+			if (error instanceof AuthError) {
+				response.status(401).json({ status: 'error', message: 'Invalid API key' });
+			} else {
+				response.status(500).json({ status: 'error', message: 'Internal server error' });
+			}
+		}
 	}
 
 	clearCookie(res: Response) {
